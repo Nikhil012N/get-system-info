@@ -1,0 +1,40 @@
+{
+  "name": "get-system-info",
+  "version": "1.0.1",
+  "description": "Zero-dependency enterprise-grade cross-platform system information CLI and library (Windows, macOS, Linux, BSD).",
+  "main": "src/index.js",
+  "bin": {
+    "get-system-info": "bin/cli.js",
+    "gsi": "bin/cli.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "scripts": {
+    "test": "node test/test.js",
+    "start": "node bin/cli.js"
+  },
+  "keywords": [
+    "system-info",
+    "sysinfo",
+    "msinfo32",
+    "hardware",
+    "os",
+    "cpu",
+    "memory",
+    "network",
+    "disk",
+    "cli",
+    "zero-dependency",
+    "cross-platform"
+  ],
+  "author": "Nikhil",
+  "license": "MIT",
+  "type": "commonjs"
+}
