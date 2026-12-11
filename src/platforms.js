@@ -1,27 +1,41 @@
 'use strict';
 
-const os = require('os');
-const fs = require('fs');
-const { execSafe, readFileSafe } = require('./utils');
+let os = {};
+let fs = {};
+try { os = require('os'); } catch { os = {}; }
+try { fs = require('fs'); } catch { fs = {}; }
+const { execSafe, readFileSafe, formatBytes } = require('./utils');
 
 /**
- * Windows Hardware & Platform Gatherer
+ * Windows Hardware & Platform Deep Gatherer
  */
 function getWindowsPlatform() {
   const details = {
     systemManufacturer: 'Unknown',
     systemModel: 'Unknown',
+    systemSku: '',
+    systemFamily: '',
     baseBoardManufacturer: 'Unknown',
     baseBoardProduct: 'Unknown',
     baseBoardVersion: '',
-    biosVendor: '',
+    baseBoardSerial: '',
+    biosVendor: 'Unknown',
     biosVersion: 'Unknown',
     biosDate: 'Unknown',
+    biosRelease: '',
     osName: 'Microsoft Windows',
     osVersion: '',
     osBuild: '',
+    osBuildLab: '',
+    osRevision: '',
     osEdition: '',
+    compositionEdition: '',
     registeredOwner: '',
+    registeredOrg: '',
+    installDate: '',
+    machineGuid: '',
+    secureBoot: 'Disabled',
+    virtualizationBasedSecurity: 'Disabled',
     timeZone: '',
     domain: process.env.USERDOMAIN || 'WORKGROUP',
     windowsDirectory: process.env.SystemRoot || 'C:\\Windows',
@@ -42,12 +56,17 @@ function getWindowsPlatform() {
       };
       details.systemManufacturer = getVal('SystemManufacturer') || details.systemManufacturer;
       details.systemModel = getVal('SystemProductName') || details.systemModel;
+      details.systemSku = getVal('SystemSKU') || details.systemSku;
+      details.systemFamily = getVal('SystemFamily') || details.systemFamily;
       details.baseBoardManufacturer = getVal('BaseBoardManufacturer') || details.baseBoardManufacturer;
       details.baseBoardProduct = getVal('BaseBoardProduct') || details.baseBoardProduct;
       details.baseBoardVersion = getVal('BaseBoardVersion') || details.baseBoardVersion;
       details.biosVendor = getVal('BIOSVendor') || details.biosVendor;
       details.biosVersion = getVal('BIOSVersion') || details.biosVersion;
       details.biosDate = getVal('BIOSReleaseDate') || details.biosDate;
+      const bMaj = getVal('BiosMajorRelease');
+      const bMin = getVal('BiosMinorRelease');
+      if (bMaj) details.biosRelease = `${bMaj}.${bMin || '0'}`;
     }
   } catch {
     // BIOS query failed
@@ -64,24 +83,71 @@ function getWindowsPlatform() {
           return '';
         }
       };
+      const getDword = (name) => {
+        try {
+          const m = cvReg.match(new RegExp(`${name}\\s+REG_DWORD\\s+0x([0-9a-fA-F]+)`, 'i'));
+          return m ? parseInt(m[1], 16) : null;
+        } catch {
+          return null;
+        }
+      };
+
       const pName = getVal('ProductName');
       const dVer = getVal('DisplayVersion');
       const cBuild = getVal('CurrentBuild') || getVal('CurrentBuildNumber');
       const edition = getVal('EditionID');
+      const compEdition = getVal('CompositionEditionID');
       const rOwner = getVal('RegisteredOwner');
+      const rOrg = getVal('RegisteredOrganization');
+      const bLab = getVal('BuildLabEx') || getVal('BuildLab');
+      const ubr = getDword('UBR');
+      const instDword = getDword('InstallDate');
+
       if (pName) details.osName = pName;
       if (dVer) details.osVersion = dVer;
       if (cBuild) details.osBuild = cBuild;
+      if (ubr !== null) details.osRevision = ubr.toString();
+      if (bLab) details.osBuildLab = bLab;
       if (edition) details.osEdition = edition;
-      if (rOwner) details.registeredOwner = rOwner;
+      if (compEdition) details.compositionEdition = compEdition;
+      if (rOwner && !rOwner.includes('REG_SZ')) details.registeredOwner = rOwner;
+      if (rOrg && !rOrg.includes('REG_SZ')) details.registeredOrg = rOrg;
+      if (instDword) details.installDate = new Date(instDword * 1000).toISOString().split('T')[0];
     }
   } catch {
-    // OS CurrentVersion query failed
+    // CurrentVersion query failed
   }
 
+  // Machine GUID
+  try {
+    const guidReg = execSafe('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid');
+    const m = guidReg ? guidReg.match(/MachineGuid\s+REG_SZ\s+(.+)/i) : null;
+    if (m) details.machineGuid = m[1].trim();
+  } catch {
+    // Ignored
+  }
+
+  // UEFI Secure Boot State
+  try {
+    const sbReg = execSafe('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State" /v UEFISecureBootEnabled');
+    if (sbReg && sbReg.includes('0x1')) details.secureBoot = 'Enabled (UEFI)';
+    else if (sbReg && sbReg.includes('0x0')) details.secureBoot = 'Disabled';
+  } catch {
+    // Ignored
+  }
+
+  // Virtualization-Based Security (VBS)
+  try {
+    const vbsReg = execSafe('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard" /v EnableVirtualizationBasedSecurity');
+    if (vbsReg && vbsReg.includes('0x1')) details.virtualizationBasedSecurity = 'Enabled';
+  } catch {
+    // Ignored
+  }
+
+  // TimeZone
   try {
     const tzReg = execSafe('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation" /v TimeZoneKeyName');
-    const tzMatch = tzReg.match(/TimeZoneKeyName\s+REG_SZ\s+(.+)/i);
+    const tzMatch = tzReg ? tzReg.match(/TimeZoneKeyName\s+REG_SZ\s+(.+)/i) : null;
     if (tzMatch) {
       details.timeZone = tzMatch[1].trim();
     } else {
@@ -95,20 +161,52 @@ function getWindowsPlatform() {
 }
 
 /**
- * Windows GPU Graphics Controller Detection
+ * Windows GPU Graphics Controller Detection with Driver Details & VRAM
  */
 function getWindowsGraphics() {
   const gpus = [];
   try {
-    const regOut = execSafe('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}" /s /v DriverDesc');
-    if (regOut) {
-      const matches = regOut.matchAll(/DriverDesc\s+REG_SZ\s+(.+)/gi);
+    const classGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}';
+    const regDesc = execSafe(`reg query HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\${classGuid} /v DriverDesc /s`);
+    if (regDesc) {
+      const matches = regDesc.matchAll(/HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\\{4d36e968-e325-11ce-bfc1-08002be10318\}\\(0\d+)\r?\n\s+DriverDesc\s+REG_SZ\s+(.+)/gi);
       for (const m of matches) {
-        if (m && m[1]) {
-          const name = m[1].trim();
-          if (name && !gpus.some(g => g.model === name)) {
-            gpus.push({ model: name, vendor: getVendorFromName(name) });
-          }
+        const subIndex = m[1];
+        const desc = m[2].trim();
+        if (!desc || desc.toLowerCase().includes('remote') || desc.toLowerCase().includes('mirroring')) continue;
+
+        // Query detailed attributes for this specific adapter
+        const subKey = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\${classGuid}\\${subIndex}`;
+        const subData = execSafe(`reg query ${subKey}`);
+
+        const getVal = (name) => {
+          const valMatch = subData.match(new RegExp(`${name}\\s+REG_SZ\\s+(.+)`, 'i'));
+          return valMatch ? valMatch[1].trim() : '';
+        };
+
+        const provider = getVal('ProviderName');
+        const driverVersion = getVal('DriverVersion');
+        const driverDate = getVal('DriverDate');
+
+        let vram = 'Dynamic / Shared';
+        const qwMatch = subData.match(/HardwareInformation\.qwMemorySize\s+REG_QWORD\s+0x([0-9a-fA-F]+)/i);
+        const memMatch = subData.match(/HardwareInformation\.MemorySize\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+        if (qwMatch) {
+          const bytes = parseInt(qwMatch[1], 16);
+          if (bytes > 0 && bytes < 100 * 1024 * 1024 * 1024) vram = formatBytes(bytes);
+        } else if (memMatch) {
+          const bytes = parseInt(memMatch[1], 16);
+          if (bytes > 0 && bytes < 100 * 1024 * 1024 * 1024) vram = formatBytes(bytes);
+        }
+
+        if (!gpus.some(g => g.model === desc)) {
+          gpus.push({
+            model: desc,
+            vendor: getVendorFromName(desc) || provider,
+            driverVersion: driverVersion || 'N/A',
+            driverDate: driverDate || 'N/A',
+            vram
+          });
         }
       }
     }
@@ -119,13 +217,95 @@ function getWindowsGraphics() {
 }
 
 /**
- * Windows Battery Detection via .NET SystemInformation
+ * Windows Display / Monitor Detection via PrimaryScreen Bounds
+ */
+function getWindowsDisplays() {
+  const displays = [];
+  try {
+    const psOpts = { timeout: 6000 };
+    const bounds = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.ToString()"', psOpts);
+    const bits = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.BitsPerPixel"', psOpts);
+    const dev = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::PrimaryScreen.DeviceName"', psOpts);
+
+    if (bounds) {
+      const wMatch = bounds.match(/Width=(\d+)/i);
+      const hMatch = bounds.match(/Height=(\d+)/i);
+      if (wMatch && hMatch) {
+        displays.push({
+          deviceName: dev || '\\\\.\\DISPLAY1',
+          resolution: `${wMatch[1]}x${hMatch[1]}`,
+          colorDepth: bits ? `${bits}-bit` : '32-bit',
+          isPrimary: true
+        });
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return displays;
+}
+
+/**
+ * Windows Audio Device Detection
+ */
+function getWindowsAudio() {
+  const audio = [];
+  try {
+    const regOut = execSafe('reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e96c-e325-11ce-bfc1-08002be10318}" /s /v DriverDesc');
+    if (regOut) {
+      const matches = regOut.matchAll(/DriverDesc\s+REG_SZ\s+(.+)/gi);
+      for (const m of matches) {
+        if (m && m[1]) {
+          const name = m[1].trim();
+          if (name && !audio.includes(name) && !name.toLowerCase().includes('proxy')) {
+            audio.push(name);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return audio;
+}
+
+/**
+ * Windows Physical Disk Hardware (NVMe / SSD / HDD)
+ */
+function getWindowsPhysicalDisks() {
+  const disks = [];
+  try {
+    const scsiReg = execSafe('reg query "HKLM\\HARDWARE\\DEVICEMAP\\Scsi" /s');
+    if (scsiReg) {
+      const idMatches = scsiReg.matchAll(/Identifier\s+REG_SZ\s+(.+)/gi);
+      const snMatches = scsiReg.matchAll(/SerialNumber\s+REG_SZ\s+(.+)/gi);
+      const ids = Array.from(idMatches, m => m[1].trim());
+      const sns = Array.from(snMatches, m => m[1].trim().replace(/\.$/, ''));
+
+      for (let i = 0; i < ids.length; i++) {
+        if (!disks.some(d => d.model === ids[i])) {
+          disks.push({
+            model: ids[i],
+            serial: sns[i] || 'N/A'
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return disks;
+}
+
+/**
+ * Windows Battery Detection
  */
 function getWindowsBattery() {
   try {
-    const percentStr = execSafe('powershell -NoProfile -Command "[System.Windows.Forms.SystemInformation]::PowerStatus.BatteryLifePercent"');
-    const statusStr = execSafe('powershell -NoProfile -Command "[System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()"');
-    const chargeStr = execSafe('powershell -NoProfile -Command "[System.Windows.Forms.SystemInformation]::PowerStatus.BatteryChargeStatus.ToString()"');
+    const psOpts = { timeout: 6000 };
+    const percentStr = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.BatteryLifePercent"', psOpts);
+    const statusStr = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()"', psOpts);
+    const chargeStr = execSafe('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::PowerStatus.BatteryChargeStatus.ToString()"', psOpts);
 
     if (percentStr && !isNaN(parseFloat(percentStr))) {
       const parsed = parseFloat(percentStr);
@@ -147,7 +327,7 @@ function getWindowsBattery() {
 }
 
 /**
- * macOS Deep Telemetry (system_profiler & sysctl)
+ * macOS Deep Telemetry
  */
 function getDarwinPlatform() {
   const details = {
@@ -159,6 +339,7 @@ function getDarwinPlatform() {
     chipArchitecture: (os.arch && os.arch()) || '',
     serialNumber: '',
     hardwareUUID: '',
+    secureBoot: '',
     sipEnabled: ''
   };
 
@@ -218,11 +399,99 @@ function getDarwinGraphics() {
           currentVram = '';
         }
       }
+      // Flush a trailing adapter with no Vendor/blank terminator line.
+      if (currentChipset && !gpus.some(g => g.model === currentChipset)) {
+        gpus.push({
+          model: currentChipset,
+          vram: currentVram || 'Shared',
+          vendor: getVendorFromName(currentChipset)
+        });
+      }
     }
   } catch {
     // Graceful fallback
   }
   return gpus;
+}
+
+/**
+ * macOS Display / Monitor Detection (Resolution, Retina, Bit Depth)
+ */
+function getDarwinDisplays() {
+  const displays = [];
+  try {
+    const profiler = execSafe('system_profiler SPDisplaysDataType');
+    if (profiler) {
+      const displayBlocks = profiler.split(/\r?\n\s{4,8}(?=[A-Za-z0-9\s]+:\r?\n\s{6,10}Resolution:)/);
+      for (const block of displayBlocks) {
+        const resMatch = block.match(/Resolution:\s+(\d+)\s*x\s*(\d+)/i);
+        if (resMatch) {
+          const isRetina = /Retina/i.test(block);
+          const isMain = /Main Display:\s*Yes/i.test(block) || /Primary/i.test(block) || displays.length === 0;
+          const depthMatch = block.match(/UI Looks like [^:]+:\s*([^\r\n]+)/i) || block.match(/Depth:\s*([^\r\n]+)/i);
+          displays.push({
+            deviceName: 'Apple Built-in / External Display',
+            resolution: `${resMatch[1]}x${resMatch[2]}${isRetina ? ' (Retina)' : ''}`,
+            colorDepth: depthMatch ? depthMatch[1].trim() : '32-bit',
+            isPrimary: isMain
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return displays;
+}
+
+/**
+ * macOS Audio Output & Input Devices
+ */
+function getDarwinAudio() {
+  const audio = [];
+  try {
+    const profiler = execSafe('system_profiler SPAudioDataType');
+    if (profiler) {
+      const matches = profiler.matchAll(/_name:\s*([^\r\n]+)/gi);
+      for (const m of matches) {
+        const name = m[1].trim();
+        if (name && !audio.includes(name)) {
+          audio.push(name);
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return audio;
+}
+
+/**
+ * macOS Physical Storage Disks & Media (NVMe / Apple Fabric / External)
+ */
+function getDarwinPhysicalDisks() {
+  const disks = [];
+  try {
+    const diskutil = execSafe('diskutil list -plist');
+    const profiler = execSafe('system_profiler SPNVMeDataType SPStorageDataType');
+    if (profiler) {
+      const devMatches = profiler.matchAll(/Device Model:\s*([^\r\n]+)/gi);
+      const serMatches = profiler.matchAll(/Serial Number:\s*([^\r\n]+)/gi);
+      const devs = Array.from(devMatches, m => m[1].trim());
+      const sers = Array.from(serMatches, m => m[1].trim());
+      for (let i = 0; i < devs.length; i++) {
+        if (!disks.some(d => d.model === devs[i])) {
+          disks.push({
+            model: devs[i],
+            serial: sers[i] || 'N/A'
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return disks;
 }
 
 /**
@@ -265,7 +534,9 @@ function getLinuxPlatform() {
     biosDate: '',
     boardVendor: '',
     boardName: '',
-    chassisType: ''
+    chassisType: '',
+    productUuid: '',
+    secureBoot: 'Unknown'
   };
 
   try {
@@ -289,6 +560,12 @@ function getLinuxPlatform() {
     details.boardVendor = readFileSafe('/sys/class/dmi/id/board_vendor');
     details.boardName = readFileSafe('/sys/class/dmi/id/board_name');
     details.chassisType = readFileSafe('/sys/class/dmi/id/chassis_type');
+    details.productUuid = readFileSafe('/sys/class/dmi/id/product_uuid');
+
+    // Secure boot check on Linux
+    const mokutil = execSafe('mokutil --sb-state');
+    if (mokutil && mokutil.includes('SecureBoot enabled')) details.secureBoot = 'Enabled';
+    else if (mokutil && mokutil.includes('SecureBoot disabled')) details.secureBoot = 'Disabled';
   } catch {
     // Graceful fallback
   }
@@ -322,12 +599,109 @@ function getLinuxGraphics() {
 }
 
 /**
+ * Linux Audio Devices via ALSA & PulseAudio / PipeWire
+ */
+function getLinuxAudio() {
+  const audio = [];
+  try {
+    const asound = readFileSafe('/proc/asound/cards');
+    if (asound) {
+      const matches = asound.matchAll(/\d+\s+\[[^\]]+\]:\s+([^\r\n]+)/g);
+      for (const m of matches) {
+        const name = m[1].trim();
+        if (name && !audio.includes(name)) audio.push(name);
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return audio;
+}
+
+/**
+ * Linux Display / Monitor Detection via xrandr & sysfs DRM
+ */
+function getLinuxDisplays() {
+  const displays = [];
+  try {
+    const xrandr = execSafe('xrandr --current');
+    if (xrandr) {
+      const matches = xrandr.matchAll(/(\S+)\s+connected\s+(primary\s+)?(\d+x\d+)/g);
+      for (const m of matches) {
+        displays.push({
+          deviceName: m[1],
+          resolution: m[3],
+          isPrimary: Boolean(m[2])
+        });
+      }
+    }
+
+    // Fallback: DRM modes via sysfs
+    if (displays.length === 0 && fs && typeof fs.readdirSync === 'function') {
+      const drmPath = '/sys/class/drm';
+      if (fs.existsSync && fs.existsSync(drmPath)) {
+        const entries = fs.readdirSync(drmPath);
+        for (const entry of entries) {
+          const status = readFileSafe(`${drmPath}/${entry}/status`);
+          if (status === 'connected') {
+            const mode = readFileSafe(`${drmPath}/${entry}/modes`).split('\n')[0];
+            if (mode) {
+              displays.push({
+                deviceName: entry,
+                resolution: mode.trim(),
+                isPrimary: displays.length === 0
+              });
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return displays;
+}
+
+/**
+ * Linux Physical Block Devices
+ */
+function getLinuxPhysicalDisks() {
+  const disks = [];
+  try {
+    const lsblk = execSafe('lsblk -d -o NAME,MODEL,SERIAL,SIZE,TYPE -P');
+    if (lsblk) {
+      const lines = lsblk.split('\n');
+      for (const line of lines) {
+        if (line.includes('TYPE="disk"')) {
+          const getVal = (name) => {
+            const m = line.match(new RegExp(`${name}="([^"]*)"`));
+            return m ? m[1] : '';
+          };
+          const model = getVal('MODEL');
+          if (model) {
+            disks.push({
+              model,
+              name: getVal('NAME'),
+              serial: getVal('SERIAL') || 'N/A',
+              size: getVal('SIZE')
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignored
+  }
+  return disks;
+}
+
+/**
  * Linux Battery Detection via /sys/class/power_supply
  */
 function getLinuxBattery() {
   try {
     const powerDir = '/sys/class/power_supply';
-    if (fs.existsSync(powerDir)) {
+    if (fs && typeof fs.readdirSync === 'function' && fs.existsSync && fs.existsSync(powerDir)) {
       const devices = fs.readdirSync(powerDir);
       for (const dev of devices) {
         if (dev.startsWith('BAT')) {
@@ -351,6 +725,55 @@ function getLinuxBattery() {
 }
 
 /**
+ * Generic Unix fallback (BSD and any other POSIX platform).
+ * Best-effort via uname/sysctl; missing tools simply yield empty fields.
+ */
+function getGenericPlatform() {
+  const details = {
+    distro: 'Unix',
+    distroVersion: '',
+    prettyName: '',
+    codename: '',
+    kernelVersion: (os.release && typeof os.release === 'function' && os.release()) || '',
+    architecture: (os.arch && typeof os.arch === 'function' && os.arch()) || '',
+    systemManufacturer: 'Unknown',
+    systemModel: 'Unknown',
+    biosVendor: '',
+    biosVersion: '',
+    biosDate: '',
+    boardVendor: '',
+    boardName: '',
+    chassisType: '',
+    productUuid: '',
+    secureBoot: 'Unknown'
+  };
+
+  try {
+    const unameS = execSafe('uname -s');
+    const unameR = execSafe('uname -r');
+    const unameM = execSafe('uname -m');
+    if (unameS) details.distro = unameS;
+    if (unameR) details.kernelVersion = unameR;
+    if (unameM) details.architecture = unameM;
+    details.prettyName = [unameS, unameR].filter(Boolean).join(' ') || details.distro;
+
+    // BSD sysctl values (absent on platforms without sysctl -> empty strings)
+    const vendor = execSafe('sysctl -n hw.vendor');
+    const model = execSafe('sysctl -n hw.model');
+    const product = execSafe('sysctl -n hw.product.name');
+    if (vendor && vendor !== 'hw.vendor:') details.systemManufacturer = vendor;
+    const resolvedModel = product || model;
+    if (resolvedModel && resolvedModel !== 'hw.model:') details.systemModel = resolvedModel;
+    const biosModel = execSafe('sysctl -n hw.acpi.bios.model');
+    if (biosModel) details.biosVersion = biosModel;
+  } catch {
+    // Graceful fallback: uname/sysctl unavailable
+  }
+
+  return details;
+}
+
+/**
  * Helper: detect GPU vendor
  */
 function getVendorFromName(name) {
@@ -366,11 +789,21 @@ function getVendorFromName(name) {
 module.exports = {
   getWindowsPlatform,
   getWindowsGraphics,
+  getWindowsDisplays,
+  getWindowsAudio,
+  getWindowsPhysicalDisks,
   getWindowsBattery,
   getDarwinPlatform,
   getDarwinGraphics,
+  getDarwinDisplays,
+  getDarwinAudio,
+  getDarwinPhysicalDisks,
   getDarwinBattery,
   getLinuxPlatform,
   getLinuxGraphics,
-  getLinuxBattery
+  getLinuxDisplays,
+  getLinuxAudio,
+  getLinuxPhysicalDisks,
+  getLinuxBattery,
+  getGenericPlatform
 };

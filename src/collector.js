@@ -1,22 +1,34 @@
 'use strict';
 
-const os = require('os');
-const fs = require('fs');
+let os = {};
+let fs = {};
+try { os = require('os'); } catch { os = {}; }
+try { fs = require('fs'); } catch { fs = {}; }
 const { execSafe, readFileSafe, formatBytes, formatUptime } = require('./utils');
 const {
   getWindowsPlatform,
   getWindowsGraphics,
+  getWindowsDisplays,
+  getWindowsAudio,
+  getWindowsPhysicalDisks,
   getWindowsBattery,
   getDarwinPlatform,
   getDarwinGraphics,
+  getDarwinDisplays,
+  getDarwinAudio,
+  getDarwinPhysicalDisks,
   getDarwinBattery,
   getLinuxPlatform,
   getLinuxGraphics,
-  getLinuxBattery
+  getLinuxDisplays,
+  getLinuxAudio,
+  getLinuxPhysicalDisks,
+  getLinuxBattery,
+  getGenericPlatform
 } = require('./platforms');
 
 /**
- * Enhanced CPU Details
+ * Enhanced CPU Details with Microarchitecture, Stepping, and Features
  */
 function getCpuInfo() {
   let cpus = [];
@@ -26,11 +38,15 @@ function getCpuInfo() {
     cpus = [];
   }
 
-  const model = (cpus.length > 0 && cpus[0].model) ? cpus[0].model.trim() : 'Unknown';
-  const speed = (cpus.length > 0 && cpus[0].speed) ? `${cpus[0].speed} MHz` : 'Unknown';
+  const firstCpu = (cpus.length > 0 && cpus[0] && typeof cpus[0] === 'object') ? cpus[0] : {};
+  const model = firstCpu.model ? String(firstCpu.model).trim() : 'Unknown';
+  const speed = firstCpu.speed ? `${firstCpu.speed} MHz` : 'Unknown';
   const logicalCores = cpus.length || 1;
   let physicalCores = logicalCores;
   let vendor = 'Unknown';
+  let identifier = '';
+  let stepping = '';
+  let cacheL1 = 'N/A';
   let cacheL2 = 'N/A';
   let cacheL3 = 'N/A';
 
@@ -40,17 +56,26 @@ function getCpuInfo() {
     try {
       const reg = execSafe('reg query "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"');
       if (reg) {
-        const vendorMatch = reg.match(/VendorIdentifier\s+REG_SZ\s+(.+)/i);
-        if (vendorMatch && vendorMatch[1]) vendor = vendorMatch[1].trim();
+        const getRegVal = (name) => {
+          const m = reg.match(new RegExp(`${name}\\s+REG_SZ\\s+(.+)`, 'i'));
+          return m ? m[1].trim() : '';
+        };
+        const vendorVal = getRegVal('VendorIdentifier');
+        const idVal = getRegVal('Identifier');
+        if (vendorVal) vendor = vendorVal;
+        if (idVal) identifier = idVal;
       }
     } catch {
       // Ignored
     }
-  } else if (platform === 'darwin') {
+  } else if (platform === 'darwin' || platform === 'freebsd' || platform === 'openbsd' || platform === 'netbsd' || platform === 'dragonfly') {
     try {
-      vendor = execSafe('sysctl -n machdep.cpu.vendor') || 'Apple';
+      vendor = execSafe('sysctl -n machdep.cpu.vendor') || (platform === 'darwin' ? 'Apple' : 'Unknown');
+      identifier = execSafe('sysctl -n machdep.cpu.brand_string') || '';
       const pCores = execSafe('sysctl -n hw.physicalcpu');
       if (pCores && !isNaN(parseInt(pCores, 10))) physicalCores = parseInt(pCores, 10);
+      const l1 = execSafe('sysctl -n hw.l1dcachesize');
+      if (l1 && !isNaN(parseInt(l1, 10))) cacheL1 = formatBytes(parseInt(l1, 10));
       const l2 = execSafe('sysctl -n hw.l2cachesize');
       if (l2 && !isNaN(parseInt(l2, 10))) cacheL2 = formatBytes(parseInt(l2, 10));
       const l3 = execSafe('sysctl -n hw.l3cachesize');
@@ -68,27 +93,38 @@ function getCpuInfo() {
         if (coreMatch && coreMatch[1]) physicalCores = parseInt(coreMatch[1], 10);
         const cacheMatch = cpuinfo.match(/cache size\s*:\s*(.+)/);
         if (cacheMatch && cacheMatch[1]) cacheL3 = cacheMatch[1].trim();
+        const stepMatch = cpuinfo.match(/stepping\s*:\s*(\d+)/);
+        if (stepMatch && stepMatch[1]) stepping = stepMatch[1].trim();
+        const modelNum = cpuinfo.match(/model\s*:\s*(\d+)/);
+        if (modelNum && modelNum[1]) identifier = `Family ${cpuinfo.match(/cpu family\s*:\s*(\d+)/)?.[1] || ''} Model ${modelNum[1]}`;
       }
     } catch {
       // Ignored
     }
   }
 
+  let architecture = 'Unknown';
+  let endianness = 'LE';
+  try { if (os.arch && typeof os.arch === 'function') architecture = os.arch() || 'Unknown'; } catch { /* Ignored */ }
+  try { if (os.endianness && typeof os.endianness === 'function') endianness = os.endianness() || 'LE'; } catch { /* Ignored */ }
+
   return {
     model,
     vendor,
+    identifier: identifier || 'N/A',
     speed,
     logicalCores,
     physicalCores,
-    architecture: (os.arch && os.arch()) || 'Unknown',
-    endianness: (os.endianness && os.endianness()) || 'LE',
+    architecture,
+    endianness,
+    cacheL1,
     cacheL2,
     cacheL3
   };
 }
 
 /**
- * Enhanced Memory Details
+ * Enhanced Memory Details with Available RAM & Swap
  */
 function getMemoryInfo() {
   let total = 0;
@@ -113,7 +149,8 @@ function getMemoryInfo() {
     usedFormatted: formatBytes(used),
     usePercent,
     swapTotal: 'N/A',
-    swapFree: 'N/A'
+    swapFree: 'N/A',
+    swapUsed: 'N/A'
   };
 
   if (process.platform === 'linux') {
@@ -122,18 +159,25 @@ function getMemoryInfo() {
       if (meminfo) {
         const swapTotalMatch = meminfo.match(/SwapTotal:\s+(\d+)\s+kB/);
         const swapFreeMatch = meminfo.match(/SwapFree:\s+(\d+)\s+kB/);
-        if (swapTotalMatch && swapTotalMatch[1]) mem.swapTotal = formatBytes(parseInt(swapTotalMatch[1], 10) * 1024);
-        if (swapFreeMatch && swapFreeMatch[1]) mem.swapFree = formatBytes(parseInt(swapFreeMatch[1], 10) * 1024);
+        if (swapTotalMatch && swapTotalMatch[1]) {
+          const swTotal = parseInt(swapTotalMatch[1], 10) * 1024;
+          const swFree = (swapFreeMatch && swapFreeMatch[1]) ? parseInt(swapFreeMatch[1], 10) * 1024 : 0;
+          mem.swapTotal = formatBytes(swTotal);
+          mem.swapFree = formatBytes(swFree);
+          mem.swapUsed = formatBytes(Math.max(0, swTotal - swFree));
+        }
       }
     } catch {
       // Ignored
     }
-  } else if (process.platform === 'darwin') {
+  } else if (process.platform === 'darwin' || process.platform === 'freebsd' || process.platform === 'openbsd' || process.platform === 'netbsd' || process.platform === 'dragonfly') {
     try {
       const swap = execSafe('sysctl -n vm.swapusage');
       if (swap) {
         const totalMatch = swap.match(/total\s*=\s*([0-9.]+M)/);
+        const freeMatch = swap.match(/free\s*=\s*([0-9.]+M)/);
         if (totalMatch && totalMatch[1]) mem.swapTotal = totalMatch[1];
+        if (freeMatch && freeMatch[1]) mem.swapFree = freeMatch[1];
       }
     } catch {
       // Ignored
@@ -155,7 +199,7 @@ function getDiskInfo() {
     for (const letter of letters) {
       const root = `${letter}:\\`;
       try {
-        if (fs.existsSync(root) && fs.statfsSync) {
+        if (fs && typeof fs.existsSync === 'function' && fs.existsSync(root) && fs.statfsSync) {
           const stats = fs.statfsSync(root);
           if (stats && stats.blocks && stats.bsize) {
             const total = stats.bsize * stats.blocks;
@@ -164,6 +208,7 @@ function getDiskInfo() {
             if (total > 0) {
               drives.push({
                 mount: root,
+                type: 'Local Fixed Disk',
                 totalBytes: total,
                 freeBytes: free,
                 usedBytes: used,
@@ -176,7 +221,7 @@ function getDiskInfo() {
           }
         }
       } catch {
-        // Drive not mounted, optical disk, or inaccessible
+        // Ignored
       }
     }
   } else {
@@ -193,7 +238,7 @@ function getDiskInfo() {
             const free = parseInt(parts[3], 10) * 1024;
             const mount = parts[parts.length - 1];
 
-            if (fsName.startsWith('/dev/') || mount === '/' || mount.startsWith('/System/Volumes/Data') || mount.startsWith('/home') || mount.startsWith('/mnt')) {
+            if (fsName.startsWith('/dev/') || mount === '/' || mount.startsWith('/System/Volumes/Data') || mount.startsWith('/home') || mount.startsWith('/mnt') || mount.startsWith('/media')) {
               drives.push({
                 mount,
                 filesystem: fsName,
@@ -210,10 +255,10 @@ function getDiskInfo() {
         }
       }
     } catch {
-      // Fallback
+      // Ignored
     }
 
-    if (drives.length === 0 && fs.statfsSync) {
+    if (drives.length === 0 && fs && fs.statfsSync) {
       try {
         const stats = fs.statfsSync('/');
         if (stats && stats.blocks && stats.bsize) {
@@ -262,14 +307,14 @@ function getNetworkInfo() {
       }
     }
   } catch {
-    // Graceful fallback
+    // Ignored
   }
 
   return result;
 }
 
 /**
- * Master System Information Gatherer
+ * Master Enterprise System Information Gatherer
  */
 function getSystemInfo() {
   const platform = process.platform;
@@ -280,6 +325,9 @@ function getSystemInfo() {
 
   let platformDetails = null;
   let graphics = [];
+  let displays = [];
+  let audio = [];
+  let physicalDisks = [];
   let battery = null;
   let osName = (os.type && os.type()) || 'Unknown OS';
   let systemManufacturer = 'Unknown';
@@ -290,14 +338,22 @@ function getSystemInfo() {
     if (platform === 'win32') {
       platformDetails = getWindowsPlatform();
       graphics = getWindowsGraphics();
+      displays = getWindowsDisplays();
+      audio = getWindowsAudio();
+      physicalDisks = getWindowsPhysicalDisks();
       battery = getWindowsBattery();
-      osName = `${platformDetails.osName} ${platformDetails.osVersion || ''} (Build ${platformDetails.osBuild || (os.release && os.release()) || ''})`.trim();
+
+      const osVerStr = (os.version && typeof os.version === 'function') ? os.version() : '';
+      osName = osVerStr || `${platformDetails.osName} ${platformDetails.osVersion || ''} (Build ${platformDetails.osBuild || (os.release && os.release()) || ''})`.trim();
       systemManufacturer = platformDetails.systemManufacturer;
       systemModel = platformDetails.systemModel;
       biosVersion = `${platformDetails.biosVersion} (${platformDetails.biosDate || 'N/A'})`.trim();
     } else if (platform === 'darwin') {
       platformDetails = getDarwinPlatform();
       graphics = getDarwinGraphics();
+      displays = getDarwinDisplays();
+      audio = getDarwinAudio();
+      physicalDisks = getDarwinPhysicalDisks();
       battery = getDarwinBattery();
       osName = `macOS ${platformDetails.osVersion || (os.release && os.release()) || ''} (Build ${platformDetails.osBuild || 'N/A'})`;
       systemManufacturer = 'Apple Inc.';
@@ -306,11 +362,26 @@ function getSystemInfo() {
     } else if (platform === 'linux') {
       platformDetails = getLinuxPlatform();
       graphics = getLinuxGraphics();
+      displays = getLinuxDisplays();
+      audio = getLinuxAudio();
+      physicalDisks = getLinuxPhysicalDisks();
       battery = getLinuxBattery();
       osName = platformDetails.prettyName || `${platformDetails.distro} ${platformDetails.distroVersion || ''} (Kernel ${(os.release && os.release()) || ''})`.trim();
       systemManufacturer = platformDetails.systemManufacturer || 'Generic Linux PC';
       systemModel = platformDetails.systemModel || 'Generic System';
       biosVersion = platformDetails.biosVersion ? `${platformDetails.biosVersion} (${platformDetails.biosDate || 'N/A'})` : 'N/A';
+    } else {
+      // BSD and any other platform: best-effort generic Unix collection.
+      platformDetails = getGenericPlatform();
+      try { graphics = getLinuxGraphics(); } catch { graphics = []; }
+      try { displays = getLinuxDisplays(); } catch { displays = []; }
+      try { audio = getLinuxAudio(); } catch { audio = []; }
+      try { physicalDisks = getLinuxPhysicalDisks(); } catch { physicalDisks = []; }
+      try { battery = getLinuxBattery(); } catch { battery = null; }
+      osName = platformDetails.prettyName || `${platformDetails.distro} ${(os.release && typeof os.release === 'function' && os.release()) || ''}`.trim();
+      systemManufacturer = platformDetails.systemManufacturer || 'Unknown';
+      systemModel = platformDetails.systemModel || 'Unknown';
+      biosVersion = platformDetails.biosVersion || 'N/A';
     }
   } catch {
     // Fail-safe protection
@@ -318,18 +389,27 @@ function getSystemInfo() {
 
   let loadAvg = ['0.00', '0.00', '0.00'];
   try {
-    if (os.loadavg) {
-      loadAvg = os.loadavg().map(v => (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '0.00');
+    if (os.loadavg && typeof os.loadavg === 'function') {
+      const raw = os.loadavg();
+      if (Array.isArray(raw)) {
+        loadAvg = [raw[0], raw[1], raw[2]].map(v => (typeof v === 'number' && !isNaN(v)) ? v.toFixed(2) : '0.00');
+      }
     }
   } catch {
     // Ignored
   }
 
   let currentUser = 'Unknown';
+  let userHome = '';
   try {
-    currentUser = (os.userInfo && os.userInfo().username) || process.env.USERNAME || process.env.USER || 'Unknown';
+    const u = os.userInfo && os.userInfo();
+    if (u) {
+      currentUser = u.username || process.env.USERNAME || process.env.USER || 'Unknown';
+      userHome = u.homedir || os.homedir() || '';
+    }
   } catch {
     currentUser = process.env.USERNAME || process.env.USER || 'Unknown';
+    userHome = process.env.USERPROFILE || process.env.HOME || '';
   }
 
   let systemLocale = 'en-US';
@@ -351,7 +431,36 @@ function getSystemInfo() {
     uptimeSec = 0;
   }
 
-  const memUsage = process.memoryUsage ? process.memoryUsage() : { heapUsed: 0, heapTotal: 0, external: 0 };
+  // Detect execution engine (Node.js, Bun, Deno, Electron)
+  let runtimeEngine = 'Node.js';
+  let engineVersion = process.version || '';
+  if (typeof Bun !== 'undefined') {
+    runtimeEngine = 'Bun';
+    engineVersion = Bun.version || engineVersion;
+  } else if (typeof Deno !== 'undefined') {
+    runtimeEngine = 'Deno';
+    engineVersion = Deno.version?.deno || engineVersion;
+  } else if (process.versions?.electron) {
+    runtimeEngine = 'Electron';
+    engineVersion = process.versions.electron;
+  }
+
+  let memUsage = { heapUsed: 0, heapTotal: 0, external: 0, rss: 0 };
+  try {
+    if (process.memoryUsage && typeof process.memoryUsage === 'function') {
+      memUsage = process.memoryUsage() || memUsage;
+    }
+  } catch {
+    // Ignored
+  }
+
+  let osMachine = '';
+  try {
+    if (os.machine && typeof os.machine === 'function') osMachine = os.machine();
+    else if (os.arch && typeof os.arch === 'function') osMachine = os.arch();
+  } catch {
+    osMachine = '';
+  }
 
   return {
     system: {
@@ -361,6 +470,7 @@ function getSystemInfo() {
       osPlatform: (os.platform && os.platform()) || process.platform,
       osRelease: (os.release && os.release()) || '',
       osArchitecture: (os.arch && os.arch()) || '',
+      osMachine,
       systemManufacturer,
       systemModel,
       biosVersion,
@@ -369,22 +479,29 @@ function getSystemInfo() {
       uptime: formatUptime(uptimeSec),
       uptimeSeconds: uptimeSec,
       loadAverage: `${loadAvg[0]}, ${loadAvg[1]}, ${loadAvg[2]} (1m, 5m, 15m)`,
-      currentUser
+      currentUser,
+      userHome
     },
     hardware: {
       processor: cpu,
       memory,
       graphics,
+      displays,
+      audio,
+      physicalDisks,
       battery
     },
     storage,
     network,
     platformSpecific: platformDetails,
     runtime: {
+      engine: runtimeEngine,
+      engineVersion,
       nodeVersion: process.version || '',
       v8Version: (process.versions && process.versions.v8) || '',
       pid: process.pid || 0,
       execPath: process.execPath || '',
+      rssMemory: formatBytes(memUsage.rss),
       heapUsed: formatBytes(memUsage.heapUsed),
       heapTotal: formatBytes(memUsage.heapTotal),
       externalMemory: formatBytes(memUsage.external)

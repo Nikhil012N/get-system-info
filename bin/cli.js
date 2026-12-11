@@ -17,6 +17,17 @@ process.on('unhandledRejection', (reason) => {
   process.exit(1);
 });
 
+// Broken pipe (e.g. `gsi --json | head -n 1`) must exit quietly, not crash.
+if (process.stdout && typeof process.stdout.on === 'function') {
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') {
+      process.exit(0);
+    }
+    console.error(`Output error: ${err && err.message ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
+
 const args = process.argv.slice(2);
 
 function printHelp() {
@@ -31,7 +42,7 @@ ${colors.bold}OPTIONS:${colors.reset}
   -j, --json          Output full raw system info as JSON
   -s, --summary       Output human-readable summary table (default)
   -w, --msinfo        Show Windows msinfo32 style detailed report
-  -o, --output <file> Save report to file (supports .json or .txt format)
+  -o, --output <file> Save report to file (.json or .txt); also --output=<file>
   -c, --compact       Compress/minify JSON output for network transmission
   -h, --help          Show help message
   -v, --version       Show package version
@@ -48,9 +59,9 @@ ${colors.bold}EXAMPLES:${colors.reset}
 function printVersion() {
   try {
     const pkg = require('../package.json');
-    console.log(`${pkg.name} v${pkg.version}`);
+    console.log(`${pkg.name || 'get-system-info'} v${pkg.version || 'unknown'}`);
   } catch {
-    console.log('get-system-info v1.0.0');
+    console.log('get-system-info (version unavailable)');
   }
 }
 
@@ -60,9 +71,15 @@ function run() {
   let isMsinfo = false;
   let outputFile = null;
 
+  const failOutput = (flag) => {
+    console.error(`${colors.bold}Error:${colors.reset} Flag '${flag}' requires a valid filename destination.`);
+    process.exit(1);
+  };
+
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
+    if (arg === '--') break;
     if (arg === '-h' || arg === '--help') {
       printHelp();
       process.exit(0);
@@ -86,14 +103,34 @@ function run() {
     }
     if (arg === '-s' || arg === '--summary') {
       isJson = false;
+      isCompact = false;
       continue;
     }
     if (arg === '-o' || arg === '--output') {
-      if (i + 1 >= args.length || args[i + 1].startsWith('-')) {
-        console.error(`${colors.bold}Error:${colors.reset} Flag '${arg}' requires a valid filename destination.`);
-        process.exit(1);
-      }
+      if (i + 1 >= args.length || args[i + 1].startsWith('-')) failOutput(arg);
       outputFile = args[++i];
+      continue;
+    }
+    if (arg.startsWith('--output=')) {
+      const value = arg.slice('--output='.length);
+      if (!value) failOutput('--output');
+      outputFile = value;
+      continue;
+    }
+    if (arg.startsWith('-o') && arg.length > 2) {
+      outputFile = arg.slice(2);
+      continue;
+    }
+    // Combined short flags, e.g. -jc or -jcs
+    if (/^-[a-z]+$/.test(arg) && arg.length > 2 && [...arg.slice(1)].every(ch => 'jcswvh'.includes(ch))) {
+      for (const ch of arg.slice(1)) {
+        if (ch === 'j') isJson = true;
+        else if (ch === 'c') { isCompact = true; isJson = true; }
+        else if (ch === 's') { isJson = false; isCompact = false; }
+        else if (ch === 'w') isMsinfo = true;
+        else if (ch === 'h') { printHelp(); process.exit(0); }
+        else if (ch === 'v') { printVersion(); process.exit(0); }
+      }
       continue;
     }
 

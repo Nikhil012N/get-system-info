@@ -1,7 +1,7 @@
 {
   "name": "get-system-info",
-  "version": "1.0.1",
-  "description": "Zero-dependency enterprise-grade cross-platform system information CLI and library (Windows, macOS, Linux, BSD).",
+  "version": "1.0.3",
+  "description": "Zero-dependency cross-platform system and hardware information CLI and library (Windows, macOS, Linux, BSD).",
   "main": "src/index.js",
   "bin": {
     "get-system-info": "bin/cli.js",

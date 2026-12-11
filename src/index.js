@@ -11,17 +11,27 @@ const {
 const {
   getWindowsPlatform,
   getWindowsGraphics,
+  getWindowsDisplays,
+  getWindowsAudio,
+  getWindowsPhysicalDisks,
   getWindowsBattery,
   getDarwinPlatform,
   getDarwinGraphics,
+  getDarwinDisplays,
+  getDarwinAudio,
+  getDarwinPhysicalDisks,
   getDarwinBattery,
   getLinuxPlatform,
   getLinuxGraphics,
-  getLinuxBattery
+  getLinuxDisplays,
+  getLinuxAudio,
+  getLinuxPhysicalDisks,
+  getLinuxBattery,
+  getGenericPlatform
 } = require('./platforms');
 
 const { formatTable } = require('./formatter');
-const { formatBytes, formatUptime } = require('./utils');
+const { formatBytes, formatUptime, execSafe, readFileSafe } = require('./utils');
 
 module.exports = {
   getSystemInfo,
@@ -31,14 +41,26 @@ module.exports = {
   getNetworkInfo,
   getWindowsPlatform,
   getWindowsGraphics,
+  getWindowsDisplays,
+  getWindowsAudio,
+  getWindowsPhysicalDisks,
   getWindowsBattery,
   getDarwinPlatform,
   getDarwinGraphics,
+  getDarwinDisplays,
+  getDarwinAudio,
+  getDarwinPhysicalDisks,
   getDarwinBattery,
   getLinuxPlatform,
   getLinuxGraphics,
+  getLinuxDisplays,
+  getLinuxAudio,
+  getLinuxPhysicalDisks,
   getLinuxBattery,
+  getGenericPlatform,
   formatTable,
   formatBytes,
-  formatUptime
+  formatUptime,
+  execSafe,
+  readFileSafe
 };
